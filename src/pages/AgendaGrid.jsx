@@ -477,7 +477,7 @@ export default function AgendaGrid() {
 
     const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
     const slots = []
-    let startHour = dayOfWeek === 6 ? 8 : 9
+    let startHour = isStaff && !isMobile ? 7 : (dayOfWeek === 6 ? 8 : 9)
     let endHour = isStaff ? (dayOfWeek === 6 ? 21 : 23) : (dayOfWeek === 6 ? 19 : 20)
 
     for (let h = startHour; h < endHour; h++) {
@@ -951,12 +951,13 @@ export default function AgendaGrid() {
                 const day = d.getDay()
                 if (day === 0) return "Barbearia fechada aos domingos."
                 const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
+                const openingText = isStaff && !isMobile ? "07h" : (day === 6 ? "08h" : "09h")
                 if (day === 6) {
                   const closingSabText = isStaff ? "21h" : "19h"
-                  return `Visão em grade de horários de sábado (08h às ${closingSabText}) organizados por colunas de barbeiro.`
+                  return `Visão em grade de horários de sábado (${openingText} às ${closingSabText}) organizados por colunas de barbeiro.`
                 }
                 const closingText = isStaff ? "23h" : "20h"
-                return `Visão em grade de horários (09h às ${closingText}) organizados por colunas de barbeiro.`
+                return `Visão em grade de horários (${openingText} às ${closingText}) organizados por colunas de barbeiro.`
               })()}
             </p>
           </div>
