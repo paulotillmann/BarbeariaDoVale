@@ -919,6 +919,94 @@ app.post('/api/appointments/cancel-range', authMiddleware, async (c) => {
   }
 });
 
+// Helper compartilhado para validar horário de funcionamento, bloqueios e conflitos de agenda
+async function validateAppointmentSlotConflict(db, {
+  barberId,
+  appointmentTime,
+  totalRequestedDuration = 0,
+  isStaff = false,
+  excludeAppointmentId = null
+}) {
+  if (!barberId || !appointmentTime) return null;
+
+  const cleanTime = String(appointmentTime).trim().replace(' ', 'T');
+  const dateStr = cleanTime.split('T')[0];
+  const timeStr = cleanTime.split('T')[1] || "";
+  const [reqH, reqM] = timeStr.split(':').map(Number);
+
+  if (isNaN(reqH) || isNaN(reqM)) return null;
+
+  const newStartM = reqH * 60 + reqM;
+  const newEndM = newStartM + totalRequestedDuration;
+
+  const dateParts = dateStr.split("-").map(Number);
+  if (dateParts.length === 3) {
+    const reqDateObj = new Date(dateParts[0], dateParts[1] - 1, dateParts[2]);
+    const dayOfWeek = reqDateObj.getDay();
+    if (totalRequestedDuration > 0 && dayOfWeek !== 0) {
+      const closingHour = dayOfWeek === 6 ? (isStaff ? 21 : 19) : (isStaff ? 23 : 20);
+      if (newEndM > closingHour * 60) {
+        return 'O horário selecionado ultrapassa o horário de funcionamento da barbearia.';
+      }
+    }
+  }
+
+  const existingAppts = await db.prepare(`
+    SELECT a.id, a.appointment_time, a.status, a.cancellation_reason,
+           COALESCE(
+             (SELECT SUM(s.duration_minutes) FROM appointment_services aps JOIN services s ON aps.service_id = s.id WHERE aps.appointment_id = a.id),
+             s_single.duration_minutes,
+             30
+           ) as duration_minutes
+    FROM appointments a
+    LEFT JOIN services s_single ON a.service_id = s_single.id
+    WHERE (a.barber_id = ? OR a.barber_id IN (SELECT id FROM barbers WHERE user_id = ?) OR a.barber_id IN (SELECT user_id FROM barbers WHERE id = ?))
+      AND a.appointment_time LIKE ?
+      AND (a.status != 'cancelled' OR a.cancellation_reason IS NOT NULL)
+  `).bind(barberId, barberId, barberId, `${dateStr}%`).all();
+
+  if (existingAppts && existingAppts.results) {
+    for (const appt of existingAppts.results) {
+      if (excludeAppointmentId && String(appt.id) === String(excludeAppointmentId)) continue;
+
+      const apptTimePart = String(appt.appointment_time || "").trim().replace(' ', 'T').split('T')[1] || "";
+      const [appH, appM] = apptTimePart.split(':').map(Number);
+      if (isNaN(appH) || isNaN(appM)) continue;
+
+      const apptStartM = appH * 60 + appM;
+      const isBlockedSlot = appt.status === 'cancelled' && Boolean(appt.cancellation_reason);
+
+      if (isBlockedSlot) {
+        const blockDuration = (appt.duration_minutes !== undefined && appt.duration_minutes !== null && Number(appt.duration_minutes) > 0)
+          ? Number(appt.duration_minutes)
+          : 30;
+        const blockEndM = apptStartM + blockDuration;
+        const conflictsWithBlock = totalRequestedDuration === 0
+          ? (newStartM >= apptStartM && newStartM < blockEndM)
+          : (Math.max(newStartM, apptStartM) < Math.min(newEndM, blockEndM));
+
+        if (conflictsWithBlock) {
+          return 'Este horário está bloqueado na agenda deste profissional.';
+        }
+        continue;
+      }
+
+      // Serviços com duração livre (0 min) podem ser agendados junto a agendamentos normais, mas nunca em bloqueios
+      if (totalRequestedDuration === 0) continue;
+
+      const apptDuration = (appt.duration_minutes !== undefined && appt.duration_minutes !== null) ? Number(appt.duration_minutes) : 30;
+      if (apptDuration === 0) continue;
+
+      const apptEndM = apptStartM + apptDuration;
+      if (Math.max(newStartM, apptStartM) < Math.min(newEndM, apptEndM)) {
+        return 'Este horário entra em conflito com outro agendamento existente para este profissional.';
+      }
+    }
+  }
+
+  return null;
+}
+
 // 7. Criar Agendamento
 app.post('/api/appointments', authMiddleware, async (c) => {
   const user = c.get('user');
@@ -977,60 +1065,18 @@ app.post('/api/appointments', authMiddleware, async (c) => {
       }
     }
 
-    // Verificar conflito de horário para o mesmo barbeiro (somente se a duração for > 0)
-    if (totalRequestedDuration > 0 && appointment_time) {
-      const dateStr = appointment_time.split('T')[0];
-      const timeStr = appointment_time.split('T')[1] || "";
-      const [reqH, reqM] = timeStr.split(':').map(Number);
-
-      if (!isNaN(reqH) && !isNaN(reqM)) {
-        const newStartM = reqH * 60 + reqM;
-        const newEndM = newStartM + totalRequestedDuration;
-
-        const dateParts = dateStr.split("-").map(Number);
-        const reqDateObj = new Date(dateParts[0], dateParts[1] - 1, dateParts[2]);
-        const dayOfWeek = reqDateObj.getDay();
-        const userRole = (user && user.role) ? String(user.role).toLowerCase().trim() : '';
-        const isStaff = userRole === 'admin' || userRole === 'barber' || userRole === 'secretario';
-        const closingHour = dayOfWeek === 6 ? (isStaff ? 21 : 19) : (isStaff ? 23 : 20);
-        if (dayOfWeek !== 0 && newEndM > closingHour * 60) {
-          return c.json({ error: 'O horário selecionado ultrapassa o horário de funcionamento da barbearia.' }, 400);
-        }
-
-        const existingAppts = await c.env.DB.prepare(`
-          SELECT a.id, a.appointment_time, a.status,
-                 COALESCE(
-                   (SELECT SUM(s.duration_minutes) FROM appointment_services aps JOIN services s ON aps.service_id = s.id WHERE aps.appointment_id = a.id),
-                   s_single.duration_minutes,
-                   30
-                 ) as duration_minutes
-          FROM appointments a
-          LEFT JOIN services s_single ON a.service_id = s_single.id
-          WHERE (a.barber_id = ? OR a.barber_id IN (SELECT id FROM barbers WHERE user_id = ?) OR a.barber_id IN (SELECT user_id FROM barbers WHERE id = ?)) 
-            AND a.appointment_time LIKE ? 
-            AND (a.status != 'cancelled' OR a.cancellation_reason IS NOT NULL)
-        `).bind(barber_id, barber_id, barber_id, `${dateStr}%`).all();
-
-        if (existingAppts && existingAppts.results) {
-          for (const appt of existingAppts.results) {
-            const apptTimePart = appt.appointment_time.split('T')[1] || "";
-            const [appH, appM] = apptTimePart.split(':').map(Number);
-            if (isNaN(appH) || isNaN(appM)) continue;
-
-            const apptStartM = appH * 60 + appM;
-            const apptDuration = (appt.duration_minutes !== undefined && appt.duration_minutes !== null) ? Number(appt.duration_minutes) : 30;
-            if (apptDuration === 0) continue;
-
-            const apptEndM = apptStartM + apptDuration;
-
-            const overlapStart = Math.max(newStartM, apptStartM);
-            const overlapEnd = Math.min(newEndM, apptEndM);
-
-            if (overlapStart < overlapEnd) {
-              return c.json({ error: 'Este horário entra em conflito com outro agendamento existente para este profissional.' }, 400);
-            }
-          }
-        }
+    // Verificar bloqueios de agenda (inclusive para duração livre) e conflitos de horário
+    if (appointment_time) {
+      const userRole = (user && user.role) ? String(user.role).toLowerCase().trim() : '';
+      const isStaff = userRole === 'admin' || userRole === 'barber' || userRole === 'secretario';
+      const conflictError = await validateAppointmentSlotConflict(c.env.DB, {
+        barberId: barber_id,
+        appointmentTime: appointment_time,
+        totalRequestedDuration,
+        isStaff
+      });
+      if (conflictError) {
+        return c.json({ error: conflictError }, 400);
       }
     }
 
@@ -1168,58 +1214,16 @@ app.post('/api/appointments/quick', async (c) => {
       }
     }
 
-    // 2. Verificar conflito de horário (somente se a duração for > 0)
-    if (totalRequestedDuration > 0 && appointment_time) {
-      const dateStr = appointment_time.split('T')[0];
-      const timeStr = appointment_time.split('T')[1] || "";
-      const [reqH, reqM] = timeStr.split(':').map(Number);
-
-      if (!isNaN(reqH) && !isNaN(reqM)) {
-        const newStartM = reqH * 60 + reqM;
-        const newEndM = newStartM + totalRequestedDuration;
-
-        const dateParts = dateStr.split("-").map(Number);
-        const reqDateObj = new Date(dateParts[0], dateParts[1] - 1, dateParts[2]);
-        const dayOfWeek = reqDateObj.getDay();
-        const closingHour = dayOfWeek === 6 ? 19 : 20;
-        if (dayOfWeek !== 0 && newEndM > closingHour * 60) {
-          return c.json({ error: 'O horário selecionado ultrapassa o horário de funcionamento da barbearia.' }, 400);
-        }
-
-        const existingAppts = await c.env.DB.prepare(`
-          SELECT a.id, a.appointment_time, a.status,
-                 COALESCE(
-                   (SELECT SUM(s.duration_minutes) FROM appointment_services aps JOIN services s ON aps.service_id = s.id WHERE aps.appointment_id = a.id),
-                   s_single.duration_minutes,
-                   30
-                 ) as duration_minutes
-          FROM appointments a
-          LEFT JOIN services s_single ON a.service_id = s_single.id
-          WHERE (a.barber_id = ? OR a.barber_id IN (SELECT id FROM barbers WHERE user_id = ?) OR a.barber_id IN (SELECT user_id FROM barbers WHERE id = ?)) 
-            AND a.appointment_time LIKE ? 
-            AND (a.status != 'cancelled' OR a.cancellation_reason IS NOT NULL)
-        `).bind(barber_id, barber_id, barber_id, `${dateStr}%`).all();
-
-        if (existingAppts && existingAppts.results) {
-          for (const appt of existingAppts.results) {
-            const apptTimePart = appt.appointment_time.split('T')[1] || "";
-            const [appH, appM] = apptTimePart.split(':').map(Number);
-            if (isNaN(appH) || isNaN(appM)) continue;
-
-            const apptStartM = appH * 60 + appM;
-            const apptDuration = (appt.duration_minutes !== undefined && appt.duration_minutes !== null) ? Number(appt.duration_minutes) : 30;
-            if (apptDuration === 0) continue;
-
-            const apptEndM = apptStartM + apptDuration;
-
-            const overlapStart = Math.max(newStartM, apptStartM);
-            const overlapEnd = Math.min(newEndM, apptEndM);
-
-            if (overlapStart < overlapEnd) {
-              return c.json({ error: 'Este horário entra em conflito com outro agendamento existente para este profissional.' }, 400);
-            }
-          }
-        }
+    // 2. Verificar bloqueios de agenda (inclusive para duração livre) e conflitos de horário
+    if (appointment_time) {
+      const conflictError = await validateAppointmentSlotConflict(c.env.DB, {
+        barberId: barber_id,
+        appointmentTime: appointment_time,
+        totalRequestedDuration,
+        isStaff: false
+      });
+      if (conflictError) {
+        return c.json({ error: conflictError }, 400);
       }
     }
 
@@ -1469,16 +1473,60 @@ app.put('/api/appointments/:id', authMiddleware, async (c) => {
 
     const serviceIds = Array.isArray(service_id) ? service_id : (service_id ? [service_id] : []);
     const primaryServiceId = serviceIds.length > 0 ? serviceIds[0] : existing.service_id;
+    const nextBarberId = barber_id || existing.barber_id;
+    const nextTime = appointment_time || existing.appointment_time;
+    const nextStatus = status || existing.status;
+
+    const isEditingBlock = existing.status === 'cancelled' && Boolean(existing.cancellation_reason);
+    const isSchedulingDataChanged = (
+      (barber_id && String(barber_id) !== String(existing.barber_id)) ||
+      (appointment_time && appointment_time !== existing.appointment_time) ||
+      serviceIds.length > 0
+    );
+
+    if (!isEditingBlock && isSchedulingDataChanged && nextStatus !== 'cancelled' && nextStatus !== 'absent') {
+      let totalRequestedDuration = 0;
+      if (serviceIds.length > 0) {
+        for (const sId of serviceIds) {
+          const sRow = await c.env.DB.prepare("SELECT duration_minutes FROM services WHERE id = ?").bind(sId).first();
+          if (sRow) {
+            totalRequestedDuration += (sRow.duration_minutes !== undefined && sRow.duration_minutes !== null) ? Number(sRow.duration_minutes) : 30;
+          }
+        }
+      } else {
+        const durRow = await c.env.DB.prepare(`
+          SELECT COALESCE(
+            (SELECT SUM(s.duration_minutes) FROM appointment_services aps JOIN services s ON aps.service_id = s.id WHERE aps.appointment_id = ?),
+            (SELECT duration_minutes FROM services WHERE id = ?),
+            30
+          ) as duration_minutes
+        `).bind(appointmentId, existing.service_id).first();
+        totalRequestedDuration = durRow && durRow.duration_minutes !== null ? Number(durRow.duration_minutes) : 30;
+      }
+
+      const userRole = (user && user.role) ? String(user.role).toLowerCase().trim() : '';
+      const isStaff = userRole === 'admin' || userRole === 'barber' || userRole === 'secretario';
+      const conflictError = await validateAppointmentSlotConflict(c.env.DB, {
+        barberId: nextBarberId,
+        appointmentTime: nextTime,
+        totalRequestedDuration,
+        isStaff,
+        excludeAppointmentId: appointmentId
+      });
+      if (conflictError) {
+        return c.json({ error: conflictError }, 400);
+      }
+    }
 
     await c.env.DB.prepare(`
       UPDATE appointments 
       SET barber_id = ?, service_id = ?, appointment_time = ?, status = ?
       WHERE id = ?
     `).bind(
-      barber_id || existing.barber_id,
+      nextBarberId,
       primaryServiceId,
-      appointment_time || existing.appointment_time,
-      status || existing.status,
+      nextTime,
+      nextStatus,
       appointmentId
     ).run();
 

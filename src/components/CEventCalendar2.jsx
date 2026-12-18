@@ -61,9 +61,9 @@ export default function CEventCalendar2({
     return null
   }, [selectedDate])
 
-  // Gerar slots de 30 min (No desktop, equipe inicia às 07h; no mobile/padrão, Sábado inicia 08h e Seg-Sex 09h; Domingo fechado)
+  // Gerar slots de 30 min (Equipe autenticada inicia às 07h no desktop e mobile; padrão inicia 08h no sábado e 09h seg-sex; domingo fechado)
   const isStaff = userRole === "admin" || userRole === "barber" || userRole === "secretario"
-  const startHour = isStaff && !isMobile ? 7 : (dayOfWeek === 6 ? 8 : 9)
+  const startHour = isStaff ? 7 : (dayOfWeek === 6 ? 8 : 9)
 
   const timeSlots = useMemo(() => {
     if (dayOfWeek === null || dayOfWeek === 0) return []

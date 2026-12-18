@@ -477,7 +477,7 @@ export default function AgendaGrid() {
 
     const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
     const slots = []
-    let startHour = isStaff && !isMobile ? 7 : (dayOfWeek === 6 ? 8 : 9)
+    let startHour = isStaff ? 7 : (dayOfWeek === 6 ? 8 : 9)
     let endHour = isStaff ? (dayOfWeek === 6 ? 21 : 23) : (dayOfWeek === 6 ? 19 : 20)
 
     for (let h = startHour; h < endHour; h++) {
@@ -520,14 +520,15 @@ export default function AgendaGrid() {
   const isTimeSlotBooked = (dateString, timeString, targetBarberId = selectedBarber) => {
     if (!targetBarberId || !dateString || !timeString) return false
 
-    const barbObj = barbers.find((b) => String(b.id) === String(targetBarberId))
+    const barbObj = barbers.find(
+      (b) => String(b.id) === String(targetBarberId) || (b.user_id && String(b.user_id) === String(targetBarberId))
+    )
     const barbName = barbObj ? barbObj.name : null
 
     const [slotH, slotM] = timeString.split(":").map(Number)
     if (isNaN(slotH) || isNaN(slotM)) return false
 
-    if (selectedServices.length > 0 && totalDurationMinutes === 0) return false
-
+    const isFreeDuration = selectedServices.length > 0 && totalDurationMinutes === 0
     const slotStartMinutes = slotH * 60 + slotM
     const requestedDuration = selectedServices.length > 0 ? totalDurationMinutes : 30
     const slotEndMinutes = slotStartMinutes + requestedDuration
@@ -541,30 +542,47 @@ export default function AgendaGrid() {
       const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
       const closingHour = isStaff ? (dayOfWeek === 6 ? 21 : 23) : (dayOfWeek === 6 ? 19 : 20)
       const closingMinutes = closingHour * 60
-      if (slotEndMinutes > closingMinutes) return true
+      if (!isFreeDuration && slotEndMinutes > closingMinutes) return true
     }
 
     return appointments.some((appt) => {
       // Ignorar cancelamentos comuns de clientes, mas CONSIDERAR bloqueios de agenda (que possuem cancellation_reason)
       if (appt.status === "cancelled" && !appt.cancellation_reason) return false
       if (editingAppointmentId && String(appt.id) === String(editingAppointmentId)) return false
-      if (!appt.appointment_time || !appt.appointment_time.startsWith(dateString)) return false
 
-      const matchesBarberId = appt.barber_id && String(appt.barber_id) === String(targetBarberId)
-      const matchesBarberName = barbName && appt.barber_name && appt.barber_name.toLowerCase() === barbName.toLowerCase()
+      const cleanApptTime = String(appt.appointment_time || "").trim().replace(" ", "T")
+      if (!cleanApptTime.startsWith(dateString)) return false
+
+      const matchesBarberId = appt.barber_id && (
+        String(appt.barber_id) === String(targetBarberId) ||
+        (barbObj?.id && String(appt.barber_id) === String(barbObj.id)) ||
+        (barbObj?.user_id && String(appt.barber_id) === String(barbObj.user_id))
+      )
+      const matchesBarberName = barbName && appt.barber_name && appt.barber_name.trim().toLowerCase() === barbName.trim().toLowerCase()
       if (!matchesBarberId && !matchesBarberName) return false
 
-      const timePart = appt.appointment_time.split("T")[1] || ""
+      const timePart = cleanApptTime.split("T")[1] || ""
       if (!timePart) return false
 
       const [apptH, apptM] = timePart.split(":").map(Number)
       if (isNaN(apptH) || isNaN(apptM)) return false
 
       const apptStartMinutes = apptH * 60 + apptM
-      const apptDuration = appt.duration_minutes !== undefined && appt.duration_minutes !== null ? appt.duration_minutes : 30
-      if (apptDuration === 0) return false
+      const isBlockedSlot = appt.status === "cancelled" && Boolean(appt.cancellation_reason)
+      const rawDuration = appt.duration_minutes !== undefined && appt.duration_minutes !== null ? Number(appt.duration_minutes) : 30
 
-      const apptEndMinutes = apptStartMinutes + apptDuration
+      if (isBlockedSlot) {
+        const blockEndMinutes = apptStartMinutes + (rawDuration > 0 ? rawDuration : 30)
+        return isFreeDuration
+          ? (slotStartMinutes >= apptStartMinutes && slotStartMinutes < blockEndMinutes)
+          : (Math.max(slotStartMinutes, apptStartMinutes) < Math.min(slotEndMinutes, blockEndMinutes))
+      }
+
+      // Serviços com duração livre (0 min) podem ser agendados em horários com agendamentos normais, mas nunca em bloqueios
+      if (isFreeDuration) return false
+      if (rawDuration === 0) return false
+
+      const apptEndMinutes = apptStartMinutes + rawDuration
 
       const overlapStart = Math.max(slotStartMinutes, apptStartMinutes)
       const overlapEnd = Math.min(slotEndMinutes, apptEndMinutes)
@@ -741,7 +759,7 @@ export default function AgendaGrid() {
     }
 
     if (isTimeSlotBooked(selectedDate, selectedTime)) {
-      setError("O horário selecionado já está agendado para este profissional.")
+      setError("O horário selecionado já está agendado ou bloqueado para este profissional.")
       return
     }
 
@@ -951,7 +969,7 @@ export default function AgendaGrid() {
                 const day = d.getDay()
                 if (day === 0) return "Barbearia fechada aos domingos."
                 const isStaff = user && (user.role === "admin" || user.role === "barber" || user.role === "secretario")
-                const openingText = isStaff && !isMobile ? "07h" : (day === 6 ? "08h" : "09h")
+                const openingText = isStaff ? "07h" : (day === 6 ? "08h" : "09h")
                 if (day === 6) {
                   const closingSabText = isStaff ? "21h" : "19h"
                   return `Visão em grade de horários de sábado (${openingText} às ${closingSabText}) organizados por colunas de barbeiro.`
@@ -1511,7 +1529,7 @@ export default function AgendaGrid() {
                           }`}
                           title={
                             isBooked
-                              ? "Horário já agendado para este profissional"
+                              ? "Horário indisponível (agendado ou bloqueado) para este profissional"
                               : isPast
                               ? "Horário já passou"
                               : `Selecionar ${time}`

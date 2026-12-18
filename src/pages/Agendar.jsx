@@ -213,13 +213,16 @@ export default function Agendar() {
 
     if (!targetBarberId) return null
 
-    const barbObj = barbers.find(b => String(b.id) === String(targetBarberId))
+    const barbObj = barbers.find(
+      b => String(b.id) === String(targetBarberId) || (b.user_id && String(b.user_id) === String(targetBarberId))
+    )
     const barbName = barbObj ? barbObj.name : null
 
     const [slotH, slotM] = timeString.split(':').map(Number)
     if (isNaN(slotH) || isNaN(slotM)) return null
 
     const slotStartMinutes = slotH * 60 + slotM
+    const isFreeDuration = selectedServices.length > 0 && totalDurationMinutes === 0
     const requestedDuration = selectedServices.length > 0 ? totalDurationMinutes : 30
     const slotEndMinutes = slotStartMinutes + requestedDuration
 
@@ -232,7 +235,7 @@ export default function Agendar() {
       }
     }
     const closingMinutes = closingHour * 60
-    if (slotEndMinutes > closingMinutes) {
+    if (!isFreeDuration && slotEndMinutes > closingMinutes) {
       const endH = String(Math.floor(slotEndMinutes / 60)).padStart(2, '0')
       const endM = String(slotEndMinutes % 60).padStart(2, '0')
       return `O(s) serviço(s) selecionado(s) possuem duração total de ${requestedDuration} min. Iniciando às ${timeString}, o atendimento terminaria às ${endH}:${endM}, ultrapassando o horário de encerramento das ${closingHour}:00.`
@@ -241,7 +244,8 @@ export default function Agendar() {
     // 2. Verificar conflitos com agendamentos ou bloqueios existentes
     for (const appt of appointments) {
       if (appt.status === 'cancelled' && !appt.cancellation_reason) continue
-      if (!appt.appointment_time || !appt.appointment_time.startsWith(dateString)) continue
+      const cleanApptTime = String(appt.appointment_time || "").trim().replace(" ", "T")
+      if (!cleanApptTime.startsWith(dateString)) continue
 
       const matchesBarberId = appt.barber_id && (
         String(appt.barber_id) === String(targetBarberId) ||
@@ -251,15 +255,31 @@ export default function Agendar() {
       const matchesBarberName = barbName && appt.barber_name && appt.barber_name.trim().toLowerCase() === barbName.trim().toLowerCase()
       if (!matchesBarberId && !matchesBarberName) continue
 
-      const timePart = appt.appointment_time.split('T')[1] || ""
+      const timePart = cleanApptTime.split('T')[1] || ""
       const [apptH, apptM] = timePart.split(':').map(Number)
       if (isNaN(apptH) || isNaN(apptM)) continue
 
       const apptStartMinutes = apptH * 60 + apptM
-      const apptDuration = (appt.duration_minutes !== undefined && appt.duration_minutes !== null) ? Number(appt.duration_minutes) : 30
-      if (apptDuration === 0) continue
+      const isBlockedSlot = appt.status === 'cancelled' && Boolean(appt.cancellation_reason)
+      const rawDuration = (appt.duration_minutes !== undefined && appt.duration_minutes !== null) ? Number(appt.duration_minutes) : 30
 
-      const apptEndMinutes = apptStartMinutes + apptDuration
+      if (isBlockedSlot) {
+        const blockEndMinutes = apptStartMinutes + (rawDuration > 0 ? rawDuration : 30)
+        const conflictsWithBlock = isFreeDuration
+          ? (slotStartMinutes >= apptStartMinutes && slotStartMinutes < blockEndMinutes)
+          : (Math.max(slotStartMinutes, apptStartMinutes) < Math.min(slotEndMinutes, blockEndMinutes))
+
+        if (conflictsWithBlock) {
+          return `Horário bloqueado na agenda do profissional (${appt.cancellation_reason}).`
+        }
+        continue
+      }
+
+      // Serviços com duração livre (0 min) não conflitam com agendamentos normais, apenas com horários bloqueados
+      if (isFreeDuration) continue
+      if (rawDuration === 0) continue
+
+      const apptEndMinutes = apptStartMinutes + rawDuration
 
       const overlapStart = Math.max(slotStartMinutes, apptStartMinutes)
       const overlapEnd = Math.min(slotEndMinutes, apptEndMinutes)
@@ -271,9 +291,6 @@ export default function Agendar() {
         const apptEndMStr = String(apptEndMinutes % 60).padStart(2, '0')
 
         if (slotStartMinutes === apptStartMinutes) {
-          if (appt.cancellation_reason) {
-            return `Horário bloqueado na agenda do profissional (${appt.cancellation_reason}).`
-          }
           return `Este profissional já possui um agendamento reservado às ${timeString}.`
         }
 
